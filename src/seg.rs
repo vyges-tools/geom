@@ -290,11 +290,18 @@ fn add_wide(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
 /// `e'` (a whole end point, or the crossing point on the line, whose distance to `s` is along that
 /// line), and the distance of each end of `s` to the line of `e` where its foot lies within `e'`.
 pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
+    near_on_side_lim(e, s, side, d, false)
+}
+
+/// [`near_on_side`] with the limit's kind: `incl` true decides `dist <= d` (a tie at exactly `d` is in),
+/// false `dist < d`. Decided exactly either way.
+pub fn near_on_side_lim(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64, incl: bool) -> bool {
     debug_assert!([e.0, e.1, s.0, s.1].into_iter().all(in_range));
     debug_assert!(s.0 != s.1 && e.0 != e.1 && side != 0);
-    if d <= 0 {
+    if d < 0 || (d == 0 && !incl) {
         return false;
     }
+    let under = |o: Ordering| o == Ordering::Less || (incl && o == Ordering::Equal);
     let sd = i128::from(side.signum());
     let (r0, r1) = (orient(s.0, s.1, e.0), orient(s.0, s.1, e.1));
     let (in0, in1) = (sd * r0 >= 0, sd * r1 >= 0);
@@ -304,7 +311,7 @@ pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
     // every distance in range is under 2^32; a larger limit holds them all
     let du = (d.unsigned_abs() as u128).min(1 << 33);
     let d = du as i64;
-    let less = |p: Pt| point_seg_dist2(p, s).cmp_dist(d) == Ordering::Less;
+    let less = |p: Pt| under(point_seg_dist2(p, s).cmp_dist(d));
     if (in0 && less(e.0)) || (in1 && less(e.1)) {
         return true;
     }
@@ -329,7 +336,7 @@ pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
             let (cx, cy) = (ox * q + n * ex, oy * q + n * ey);
             let l = add_wide(mul_wide(cx.unsigned_abs(), cx.unsigned_abs()), mul_wide(cy.unsigned_abs(), cy.unsigned_abs()));
             let r = du * q.unsigned_abs();
-            l < mul_wide(r, r)
+            under(l.cmp(&mul_wide(r, r)))
         };
         if near_end(s.0) || near_end(s.1) {
             return true;
@@ -344,7 +351,7 @@ pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
         let inside = cmp_prod(m, lo.1, lo.0, l2i) != Ordering::Less && cmp_prod(m, hi.1, hi.0, l2i) != Ordering::Greater;
         if inside {
             let c = orient(e.0, e.1, p).unsigned_abs();
-            if mul_wide(c, c) < mul_wide(du * du, l2) {
+            if under(mul_wide(c, c).cmp(&mul_wide(du * du, l2))) {
                 return true;
             }
         }
@@ -364,11 +371,16 @@ pub const STRIP_LIMIT: i32 = 1 << 26;
 /// that qualify form one interval of `e`'s parameter, bounded by fractions; the distance is least at
 /// one of its ends.
 pub fn near_in_strip(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> Option<bool> {
+    near_in_strip_lim(e, s, side, d, false)
+}
+
+/// [`near_in_strip`] with the limit's kind: `incl` true decides `dist <= d`, false `dist < d`.
+pub fn near_in_strip_lim(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64, incl: bool) -> Option<bool> {
     if [e.0, e.1, s.0, s.1].iter().any(|p| p.0.abs() > STRIP_LIMIT || p.1.abs() > STRIP_LIMIT) {
         return None;
     }
     debug_assert!(s.0 != s.1 && side != 0);
-    if d <= 0 {
+    if d < 0 || (d == 0 && !incl) {
         return Some(false);
     }
     let sd = i128::from(side.signum());
@@ -407,7 +419,8 @@ pub fn near_in_strip(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> Option<bool>
     let under = |(n, q): (i128, i128)| {
         let v = (o0 * q + n * (o1 - o0)).unsigned_abs();
         let qq = q.unsigned_abs();
-        mul_wide(v, v) < mul_wide(du * du * (l as u128), qq * qq)
+        let o = mul_wide(v, v).cmp(&mul_wide(du * du * (l as u128), qq * qq));
+        o == Ordering::Less || (incl && o == Ordering::Equal)
     };
     Some(under(lo) || under(hi))
 }
@@ -554,6 +567,43 @@ mod tests {
         assert!(!near_on_side(e4, s4, 1, 42));
     }
 
+    /// Rule (`EXT/INT ... <= d`, HRP_O_1 and DEUPAD_R_7 of the ICsprout deck): an inclusive limit takes in a
+    /// pair at exactly `d`, which `< d` leaves out; everything nearer or farther is decided as before. Ties on
+    /// a whole distance (parallel at 3) and on a 3-4-5 corner (an end of `e` 5 from an end of `s`).
+    #[test]
+    fn inclusive_limit_takes_in_the_tie() {
+        let s = ((0, 0), (10, 0));
+        let par = ((0, 3), (10, 3));
+        assert!(!near_on_side(par, s, 1, 3));
+        assert!(near_on_side_lim(par, s, 1, 3, true));
+        assert!(!near_on_side_lim(par, s, 1, 2, true));
+        assert!(near_on_side_lim(par, s, 1, 4, false));
+        // below the line (right side): (-3, -4) is 5 from (0, 0)
+        let e = ((-3, -4), (-6, -8));
+        assert!(!near_on_side(e, s, -1, 5));
+        assert!(near_on_side_lim(e, s, -1, 5, true));
+        assert!(!near_on_side_lim(e, s, -1, 4, true));
+        // a crossing beyond the end of s, 3 from (10, 0): a tie through the 256-bit product
+        let c = ((12, -1), (16, 3));
+        assert!(!near_on_side(c, s, 1, 3));
+        assert!(near_on_side_lim(c, s, 1, 3, true));
+        // an end of s whose foot falls inside e: (100, 0) to x + y = 160 is 42.43, no whole tie either way
+        assert!(near_on_side_lim(((120, 40), (160, 0)), ((0, 0), (100, 0)), 1, 43, true));
+        assert!(!near_on_side_lim(((120, 40), (160, 0)), ((0, 0), (100, 0)), 1, 42, true));
+        // a vertical pair 7 apart, measured on the left of a downward s (the +x side)
+        assert!(near_on_side_lim(((17, -5), (17, 5)), ((10, 5), (10, -5)), 1, 7, true));
+        assert!(!near_on_side(((17, -5), (17, 5)), ((10, 5), (10, -5)), 1, 7));
+        // projection: parallel above at 3, and the 45-degree edge entering the band at y = 3
+        assert_eq!(near_in_strip(((5, 3), (20, 3)), s, 1, 3), Some(false));
+        assert_eq!(near_in_strip_lim(((5, 3), (20, 3)), s, 1, 3, true), Some(true));
+        assert_eq!(near_in_strip_lim(((5, 3), (20, 3)), s, 1, 2, true), Some(false));
+        assert_eq!(near_in_strip_lim(((12, 1), (6, 7)), s, 1, 3, true), Some(true));
+        assert_eq!(near_in_strip_lim(((12, 1), (6, 7)), s, 1, 2, true), Some(false));
+        // a limit of 0: only a touch, and only when inclusive
+        assert!(near_on_side_lim(((5, 0), (5, 4)), s, 1, 0, true));
+        assert!(!near_on_side(((5, 0), (5, 4)), s, 1, 0));
+    }
+
     /// Rule (oracle): against a dense float search over the clipped part, on random small segments,
     /// wherever the float answer is not within 1e-6 of the limit.
     #[test]
@@ -565,7 +615,7 @@ mod tests {
             x ^= x << 17;
             (x % (2 * n as u64 + 1)) as i32 - n
         };
-        let mut checked = 0;
+        let (mut checked, mut ties) = (0, 0);
         for _ in 0..20000 {
             let s = ((rnd(12), rnd(12)), (rnd(12), rnd(12)));
             let e = ((rnd(12), rnd(12)), (rnd(12), rnd(12)));
@@ -603,13 +653,22 @@ mod tests {
                 }
                 dist(at(a)).min(dist(at(lo))).min(dist(at(hi)))
             };
-            if (best - d as f64).abs() < 1e-6 || (lo <= hi && (f0 == 0.0 || f1 == 0.0) && best.is_infinite()) {
+            if lo <= hi && (f0 == 0.0 || f1 == 0.0) && best.is_infinite() {
+                continue;
+            }
+            if (best - d as f64).abs() < 1e-6 {
+                // a tie (small coordinates: the squared distance is a fraction of small denominator, so this
+                // close is equal): `<= d` takes it in, `< d` does not
+                assert!(near_on_side_lim(e, s, side, d, true) && !near_on_side(e, s, side, d), "tie: e {e:?} s {s:?} side {side} d {d}");
+                ties += 1;
                 continue;
             }
             assert_eq!(near_on_side(e, s, side, d), best < d as f64, "e {e:?} s {s:?} side {side} d {d} best {best}");
+            assert_eq!(near_on_side_lim(e, s, side, d, true), best < d as f64, "<=: e {e:?} s {s:?} side {side} d {d} best {best}");
             checked += 1;
         }
         assert!(checked > 10000, "{checked}");
+        assert!(ties > 20, "{ties}");
     }
 
     /// Rule: products of 128-bit values compare exactly in 256 bits, signs included.
@@ -685,6 +744,7 @@ mod tests {
                 continue;
             }
             assert_eq!(near_in_strip(e, s, side, d), Some(best < d as f64), "e {e:?} s {s:?} side {side} d {d} best {best}");
+            assert_eq!(near_in_strip_lim(e, s, side, d, true), Some(best < d as f64), "<=: e {e:?} s {s:?} side {side} d {d} best {best}");
             checked += 1;
         }
         assert!(checked > 5000, "{checked}");
