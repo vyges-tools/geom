@@ -355,8 +355,8 @@ pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
 /// The coordinate range of [`near_in_strip`]: within it every product there fits its type.
 pub const STRIP_LIMIT: i32 = 1 << 26;
 
-/// Is some point of segment `e`, on the closed side `side` of the line through `s` and within the
-/// band square across `s` (its foot on `s`, ends included), closer than `d` to that line? The
+/// Is some part of segment `e` (of positive length), on the closed side `side` of the line through
+/// `s` and within the band square across `s` (its foot on `s`), closer than `d` to that line? The
 /// projection (OPPOSITE) measurement of an edge pair, decided exactly. `None` when a coordinate lies
 /// outside `±STRIP_LIMIT`.
 ///
@@ -396,7 +396,9 @@ pub fn near_in_strip(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> Option<bool>
             }
         }
     }
-    if lo.0 * hi.1 > hi.0 * lo.1 {
+    // a part of positive length: an edge meeting the band only at a point (an end of the band, or the
+    // line) is not across it
+    if lo.0 * hi.1 >= hi.0 * lo.1 {
         return Some(false);
     }
     // the side distance at t = n / q is (o0 q + n (o1 - o0)) / q / |s|; under d iff its square is under
@@ -640,6 +642,9 @@ mod tests {
         assert_eq!(near_in_strip(((31, 3), (1, 33)), s, 1, 24), Some(false));
         assert_eq!(near_in_strip(((31, 3), (1, 33)), s, 1, 25), Some(true));
         assert_eq!(near_in_strip(((0, 0), (1, STRIP_LIMIT + 1)), s, 1, 1), None);
+        // parallel, meeting the band only at its end (x = 10): no run across
+        assert_eq!(near_in_strip(((10, 2), (20, 2)), s, 1, 5), Some(false));
+        assert_eq!(near_in_strip(((9, 2), (20, 2)), s, 1, 5), Some(true));
     }
 
     /// Rule (oracle): against a float scan of the band, on random small segments, away from ties.
