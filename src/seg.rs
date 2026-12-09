@@ -352,6 +352,64 @@ pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
     false
 }
 
+/// The coordinate range of [`near_in_strip`]: within it every product there fits its type.
+pub const STRIP_LIMIT: i32 = 1 << 26;
+
+/// Is some point of segment `e`, on the closed side `side` of the line through `s` and within the
+/// band square across `s` (its foot on `s`, ends included), closer than `d` to that line? The
+/// projection (OPPOSITE) measurement of an edge pair, decided exactly. `None` when a coordinate lies
+/// outside `±STRIP_LIMIT`.
+///
+/// Along `e` the signed distance to the line and the position along `s` are linear, so the points
+/// that qualify form one interval of `e`'s parameter, bounded by fractions; the distance is least at
+/// one of its ends.
+pub fn near_in_strip(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> Option<bool> {
+    if [e.0, e.1, s.0, s.1].iter().any(|p| p.0.abs() > STRIP_LIMIT || p.1.abs() > STRIP_LIMIT) {
+        return None;
+    }
+    debug_assert!(s.0 != s.1 && side != 0);
+    if d <= 0 {
+        return Some(false);
+    }
+    let sd = i128::from(side.signum());
+    let (o0, o1) = (sd * orient(s.0, s.1, e.0), sd * orient(s.0, s.1, e.1));
+    let (m0, m1) = (dot(s.0, s.1, e.0), dot(s.0, s.1, e.1));
+    let l = len2(s.0, s.1) as i128;
+    // t in [lo, hi] (fractions num/den, den > 0) where a + b t >= 0 for each constraint
+    let (mut lo, mut hi) = ((0i128, 1i128), (1i128, 1i128));
+    for (a, b) in [(o0, o1 - o0), (m0, m1 - m0), (l - m0, m0 - m1)] {
+        if b == 0 {
+            if a < 0 {
+                return Some(false);
+            }
+        } else if b > 0 {
+            // t >= -a / b
+            let f = (-a, b);
+            if f.0 * lo.1 > lo.0 * f.1 {
+                lo = f;
+            }
+        } else {
+            // t <= a / -b
+            let f = (a, -b);
+            if f.0 * hi.1 < hi.0 * f.1 {
+                hi = f;
+            }
+        }
+    }
+    if lo.0 * hi.1 > hi.0 * lo.1 {
+        return Some(false);
+    }
+    // the side distance at t = n / q is (o0 q + n (o1 - o0)) / q / |s|; under d iff its square is under
+    // d^2 |s|^2 (both ends are on the side, so the value is not negative)
+    let du = (d.unsigned_abs() as u128).min(1 << 30);
+    let under = |(n, q): (i128, i128)| {
+        let v = (o0 * q + n * (o1 - o0)).unsigned_abs();
+        let qq = q.unsigned_abs();
+        mul_wide(v, v) < mul_wide(du * du * (l as u128), qq * qq)
+    };
+    Some(under(lo) || under(hi))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +618,70 @@ mod tests {
         assert_eq!(cmp_prod(-big, big, big - 1, -(big + 1)), Ordering::Less);
         assert_eq!(cmp_prod(0, 5, -1, 1), Ordering::Greater);
         assert_eq!(add_wide((0, u128::MAX), (0, 1)), (1, 0));
+    }
+
+    /// Rule: the projection measurement takes only the part of `e` square across `s` and on its side:
+    /// a 45-degree edge whose near end lies past the end of `s` is measured where it enters the band.
+    #[test]
+    fn near_in_strip_cases() {
+        let s = ((0, 0), (10, 0));
+        // parallel above, gap 3, overlapping the band
+        assert_eq!(near_in_strip(((5, 3), (20, 3)), s, 1, 4), Some(true));
+        assert_eq!(near_in_strip(((5, 3), (20, 3)), s, 1, 3), Some(false));
+        // wholly past the end of s: outside the band
+        assert_eq!(near_in_strip(((11, 1), (20, 1)), s, 1, 100), Some(false));
+        // rising from (12, 1) to (6, 7): it enters the band at x = 10, y = 3 (distance 3)
+        let e = ((12, 1), (6, 7));
+        assert_eq!(near_in_strip(e, s, 1, 3), Some(false));
+        assert_eq!(near_in_strip(e, s, 1, 4), Some(true));
+        // on the other side nothing
+        assert_eq!(near_in_strip(e, s, -1, 100), Some(false));
+        // entering the band at a third of a unit: (31, 3) to (1, 33) crosses x = 10 at y = 24
+        assert_eq!(near_in_strip(((31, 3), (1, 33)), s, 1, 24), Some(false));
+        assert_eq!(near_in_strip(((31, 3), (1, 33)), s, 1, 25), Some(true));
+        assert_eq!(near_in_strip(((0, 0), (1, STRIP_LIMIT + 1)), s, 1, 1), None);
+    }
+
+    /// Rule (oracle): against a float scan of the band, on random small segments, away from ties.
+    #[test]
+    fn near_in_strip_matches_a_float_scan() {
+        let mut x: u64 = 0x5851f42d4c957f2d;
+        let mut rnd = |n: i32| -> i32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % (2 * n as u64 + 1)) as i32 - n
+        };
+        let mut checked = 0;
+        for _ in 0..20000 {
+            let (s, e) = (((rnd(12), rnd(12)), (rnd(12), rnd(12))), ((rnd(12), rnd(12)), (rnd(12), rnd(12))));
+            if s.0 == s.1 || e.0 == e.1 {
+                continue;
+            }
+            let side: i8 = if rnd(1) >= 0 { 1 } else { -1 };
+            let d = i64::from(rnd(8).abs() + 1);
+            let (sx, sy) = ((s.1 .0 - s.0 .0) as f64, (s.1 .1 - s.0 .1) as f64);
+            let l = (sx * sx + sy * sy).sqrt();
+            let mut best = f64::INFINITY;
+            let mut near_edge = false;
+            for k in 0..=4000 {
+                let t = k as f64 / 4000.0;
+                let (px, py) = (e.0 .0 as f64 + t * (e.1 .0 - e.0 .0) as f64, e.0 .1 as f64 + t * (e.1 .1 - e.0 .1) as f64);
+                let o = side as f64 * (sx * (py - s.0 .1 as f64) - sy * (px - s.0 .0 as f64)) / l;
+                let m = ((px - s.0 .0 as f64) * sx + (py - s.0 .1 as f64) * sy) / (l * l);
+                if o.abs() < 1e-3 || m.abs() < 1e-3 || (m - 1.0).abs() < 1e-3 {
+                    near_edge = true;
+                }
+                if o >= 0.0 && (0.0..=1.0).contains(&m) {
+                    best = best.min(o);
+                }
+            }
+            if near_edge || (best - d as f64).abs() < 0.05 {
+                continue;
+            }
+            assert_eq!(near_in_strip(e, s, side, d), Some(best < d as f64), "e {e:?} s {s:?} side {side} d {d} best {best}");
+            checked += 1;
+        }
+        assert!(checked > 5000, "{checked}");
     }
 }
