@@ -249,6 +249,109 @@ pub fn seg_seg_dist2(a: (Pt, Pt), b: (Pt, Pt)) -> SqDist {
         .unwrap_or(SqDist::ZERO)
 }
 
+/// A signed 256-bit product compared: `a * b` against `c * d`.
+fn cmp_prod(a: i128, b: i128, c: i128, d: i128) -> Ordering {
+    let sign = |x: i128, y: i128| -> i8 {
+        if x == 0 || y == 0 {
+            0
+        } else if (x < 0) == (y < 0) {
+            1
+        } else {
+            -1
+        }
+    };
+    let (sl, sr) = (sign(a, b), sign(c, d));
+    if sl != sr {
+        return sl.cmp(&sr);
+    }
+    let (l, r) = (mul_wide(a.unsigned_abs(), b.unsigned_abs()), mul_wide(c.unsigned_abs(), d.unsigned_abs()));
+    if sl >= 0 {
+        l.cmp(&r)
+    } else {
+        r.cmp(&l)
+    }
+}
+
+/// The 256-bit sum of two 256-bit values (high, low); no overflow for the sums used here.
+fn add_wide(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    let (lo, carry) = a.1.overflowing_add(b.1);
+    (a.0 + b.0 + u128::from(carry), lo)
+}
+
+/// Is some point of segment `e`, on the closed side `side` of the line through `s` (`side > 0`:
+/// left of `s.0 -> s.1`, where [`orient`] is positive; `side < 0`: right), closer than `d` to the
+/// segment `s`? Decided exactly.
+///
+/// This is the one-sided Euclidean measurement of an edge pair: the part of `e` on the measured
+/// side of `s` and within `d` of it. Where `e` crosses the line through `s`, the crossing point
+/// (generally off the grid) bounds that part; it is kept as a fraction, never rounded.
+///
+/// The least distance of the clipped part `e'` to `s` is the least of: the distance of each end of
+/// `e'` (a whole end point, or the crossing point on the line, whose distance to `s` is along that
+/// line), and the distance of each end of `s` to the line of `e` where its foot lies within `e'`.
+pub fn near_on_side(e: (Pt, Pt), s: (Pt, Pt), side: i8, d: i64) -> bool {
+    debug_assert!([e.0, e.1, s.0, s.1].into_iter().all(in_range));
+    debug_assert!(s.0 != s.1 && e.0 != e.1 && side != 0);
+    if d <= 0 {
+        return false;
+    }
+    let sd = i128::from(side.signum());
+    let (r0, r1) = (orient(s.0, s.1, e.0), orient(s.0, s.1, e.1));
+    let (in0, in1) = (sd * r0 >= 0, sd * r1 >= 0);
+    if !in0 && !in1 {
+        return false;
+    }
+    // every distance in range is under 2^32; a larger limit holds them all
+    let du = (d.unsigned_abs() as u128).min(1 << 33);
+    let d = du as i64;
+    let less = |p: Pt| point_seg_dist2(p, s).cmp_dist(d) == Ordering::Less;
+    if (in0 && less(e.0)) || (in1 && less(e.1)) {
+        return true;
+    }
+    // the part of e on the side: parameters [lo, hi] along e as fractions (num, den > 0)
+    let (lo, hi) = if in0 && in1 {
+        ((0i128, 1i128), (1i128, 1i128))
+    } else {
+        // the crossing with the line through s: t = r0 / (r0 - r1)
+        let (mut n, mut q) = (r0, r0 - r1);
+        if q < 0 {
+            (n, q) = (-n, -q);
+        }
+        if intersection(e, s) != Crossing::None {
+            // the crossing (or an end on the line) lies on s itself: distance zero
+            return true;
+        }
+        // the crossing lies on the line beyond an end of s: its distance to s is to the nearer end,
+        // |X - P|^2 = |(e0 - P) q + n (e1 - e0)|^2 / q^2, compared with d^2 in 256 bits
+        let (ex, ey) = sub(e.1, e.0);
+        let near_end = |p: Pt| {
+            let (ox, oy) = sub(e.0, p);
+            let (cx, cy) = (ox * q + n * ex, oy * q + n * ey);
+            let l = add_wide(mul_wide(cx.unsigned_abs(), cx.unsigned_abs()), mul_wide(cy.unsigned_abs(), cy.unsigned_abs()));
+            let r = du * q.unsigned_abs();
+            l < mul_wide(r, r)
+        };
+        if near_end(s.0) || near_end(s.1) {
+            return true;
+        }
+        if in0 { ((0, 1), (n, q)) } else { ((n, q), (1, 1)) }
+    };
+    // an end of s whose foot on e's line lies within [lo, hi]: its distance to that line
+    let l2 = len2(e.0, e.1);
+    let l2i = l2 as i128;
+    for p in [s.0, s.1] {
+        let m = dot(e.0, e.1, p);
+        let inside = cmp_prod(m, lo.1, lo.0, l2i) != Ordering::Less && cmp_prod(m, hi.1, hi.0, l2i) != Ordering::Greater;
+        if inside {
+            let c = orient(e.0, e.1, p).unsigned_abs();
+            if mul_wide(c, c) < mul_wide(du * du, l2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +465,100 @@ mod tests {
         assert_eq!(d.cmp_dist(1), Ordering::Less);
         // end to end
         assert_eq!(seg_seg_dist2(((0, 0), (1, 0)), ((4, 4), (9, 9))), SqDist { num: 25, den: 1 });
+    }
+
+    /// Rule: the one-sided measurement takes only the part of `e` on the measured side of `s`, and
+    /// decides `< d` exactly, including where `e` crosses the line through `s` off the grid.
+    #[test]
+    fn near_on_side_cases() {
+        let s = ((0, 0), (10, 0)); // left (side +1) is y > 0
+        // parallel above, gap 3
+        assert!(near_on_side(((0, 3), (10, 3)), s, 1, 4));
+        assert!(!near_on_side(((0, 3), (10, 3)), s, 1, 3), "a tie is not under the limit");
+        assert!(!near_on_side(((0, 3), (10, 3)), s, -1, 100), "wholly on the other side");
+        // 45-degree edge from below the line to above, crossing it at x = 13 (beyond s's end):
+        // only the part above counts; its nearest point to s is the crossing, 3 from (10, 0)
+        let e = ((12, -1), (16, 3));
+        assert!(!near_on_side(e, s, 1, 3));
+        assert!(near_on_side(e, s, 1, 4));
+        // the same edge measured on the lower side: the end (12, -1) is sqrt(5) away
+        assert!(near_on_side(e, s, -1, 3));
+        assert!(!near_on_side(e, s, -1, 2));
+        // crossing off the grid at x = 10.5: distance 1/2 from (10, 0)
+        let e2 = ((10, -1), (11, 1));
+        assert!(near_on_side(e2, s, 1, 1));
+        // an end of s whose foot on e's line lies inside the part: (100, 0) to the line x + y = 160 is
+        // 60 / sqrt(2) = 42.43, nearer than either end of e (44.7 and 60)
+        let (s4, e4) = (((0, 0), (100, 0)), ((120, 40), (160, 0)));
+        assert!(near_on_side(e4, s4, 1, 43));
+        assert!(!near_on_side(e4, s4, 1, 42));
+    }
+
+    /// Rule (oracle): against a dense float search over the clipped part, on random small segments,
+    /// wherever the float answer is not within 1e-6 of the limit.
+    #[test]
+    fn near_on_side_matches_a_float_search() {
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = |n: i32| -> i32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % (2 * n as u64 + 1)) as i32 - n
+        };
+        let mut checked = 0;
+        for _ in 0..20000 {
+            let s = ((rnd(12), rnd(12)), (rnd(12), rnd(12)));
+            let e = ((rnd(12), rnd(12)), (rnd(12), rnd(12)));
+            if s.0 == s.1 || e.0 == e.1 {
+                continue;
+            }
+            let side: i8 = if rnd(1) >= 0 { 1 } else { -1 };
+            let d = i64::from(rnd(8).abs() + 1);
+            let f = |p: (f64, f64)| -> f64 { (side as f64) * ((s.1 .0 - s.0 .0) as f64 * (p.1 - s.0 .1 as f64) - (s.1 .1 - s.0 .1) as f64 * (p.0 - s.0 .0 as f64)) };
+            let dist = |p: (f64, f64)| -> f64 {
+                let (ax, ay, bx, by) = (s.0 .0 as f64, s.0 .1 as f64, s.1 .0 as f64, s.1 .1 as f64);
+                let t = (((p.0 - ax) * (bx - ax) + (p.1 - ay) * (by - ay)) / ((bx - ax).powi(2) + (by - ay).powi(2))).clamp(0.0, 1.0);
+                ((p.0 - ax - t * (bx - ax)).powi(2) + (p.1 - ay - t * (by - ay)).powi(2)).sqrt()
+            };
+            let at = |t: f64| (e.0 .0 as f64 + t * (e.1 .0 - e.0 .0) as f64, e.0 .1 as f64 + t * (e.1 .1 - e.0 .1) as f64);
+            let (f0, f1) = (f(at(0.0)), f(at(1.0)));
+            let (lo, hi) = match (f0 >= 0.0, f1 >= 0.0) {
+                (true, true) => (0.0, 1.0),
+                (false, false) => (1.0, 0.0),
+                (true, false) => (0.0, f0 / (f0 - f1)),
+                (false, true) => (f0 / (f0 - f1), 1.0),
+            };
+            let best = if lo > hi {
+                f64::INFINITY
+            } else {
+                // the distance is convex along e: ternary search, then the ends
+                let (mut a, mut b) = (lo, hi);
+                for _ in 0..200 {
+                    let (m1, m2) = (a + (b - a) / 3.0, b - (b - a) / 3.0);
+                    if dist(at(m1)) <= dist(at(m2)) {
+                        b = m2;
+                    } else {
+                        a = m1;
+                    }
+                }
+                dist(at(a)).min(dist(at(lo))).min(dist(at(hi)))
+            };
+            if (best - d as f64).abs() < 1e-6 || (lo <= hi && (f0 == 0.0 || f1 == 0.0) && best.is_infinite()) {
+                continue;
+            }
+            assert_eq!(near_on_side(e, s, side, d), best < d as f64, "e {e:?} s {s:?} side {side} d {d} best {best}");
+            checked += 1;
+        }
+        assert!(checked > 10000, "{checked}");
+    }
+
+    /// Rule: products of 128-bit values compare exactly in 256 bits, signs included.
+    #[test]
+    fn signed_wide_products() {
+        let big = 1i128 << 100;
+        assert_eq!(cmp_prod(big, big, big - 1, big + 1), Ordering::Greater);
+        assert_eq!(cmp_prod(-big, big, big - 1, -(big + 1)), Ordering::Less);
+        assert_eq!(cmp_prod(0, 5, -1, 1), Ordering::Greater);
+        assert_eq!(add_wide((0, u128::MAX), (0, 1)), (1, 0));
     }
 }
