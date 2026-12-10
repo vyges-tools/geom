@@ -17,6 +17,7 @@
 
 pub mod geom;
 pub mod index;
+pub mod seg;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COPYRIGHT: &str = "© 2026 Vyges. All Rights Reserved.  https://vyges.com";
